@@ -11,7 +11,8 @@ import random
 import httpx
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import Update, LinkPreviewOptions
+from urllib.parse import quote_plus
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, filters
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -73,7 +74,7 @@ def is_authorized(user_id):
 
 
 async def request_password(update):
-    await update.message.reply_text("🔒 Bu bot himoyalangan.\nIltimos, parolni kiriting:")
+    await update.message.reply_text("🔒 This bot is protected.\nPlease enter the password:")
 
 
 async def handle_password_attempt(update, context):
@@ -86,17 +87,17 @@ async def handle_password_attempt(update, context):
     if BOT_PASSWORD and text == BOT_PASSWORD:
         AUTHORIZED_USERS.add(update.effective_user.id)
         _save_authorized()
-        # parol chatda qolmasligi uchun xabarni o'chiramiz
+        # delete the message so the password does not stay in chat
         try:
             await update.message.delete()
         except Exception:
             pass
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
-            text="✅ Parol to'g'ri! Endi botdan foydalanishingiz mumkin.\n\n/start buyrug'ini yuboring.",
+            text="✅ Password correct! You can now use the bot.\n\nSend /start.",
         )
     else:
-        await update.message.reply_text("❌ Parol noto'g'ri. Qayta urinib ko'ring:")
+        await update.message.reply_text("❌ Wrong password. Try again:")
 
 
 def require_auth(handler_func):
@@ -163,7 +164,7 @@ async def generate_with_retry(model_name, contents):
                 msg = str(e)
                 logger.warning("Gemini error (model=%s) after %.1fs: %s", current, time.monotonic() - t0, msg[:300])
                 if "404" in msg or "NOT_FOUND" in msg:
-                    break  # model nomi noto'g'ri -> keyingi model
+                    break  # wrong model name -> next model
                 if not _is_rate_limit_error(e):
                     raise
                 if attempt < MAX_RETRIES - 1:
@@ -171,7 +172,7 @@ async def generate_with_retry(model_name, contents):
                     delay = min(suggested if suggested is not None else BASE_DELAY, 8) + random.uniform(0, 1)
                     await asyncio.sleep(delay)
         logger.warning("Switching away from model %s", current)
-    raise RuntimeError("Gemini hozir band yoki javob bermayapti. 1 daqiqadan keyin qayta yuboring.")
+    raise RuntimeError("Gemini is busy or not responding. Please resend in 1 minute.")
 
 
 def parse_json_response(text):
@@ -197,6 +198,8 @@ JSON format:
   "weight": "total weight with unit",
   "rate": "total rate e.g. $2,500.00",
   "rate_per_mile": "rate per mile e.g. $3.38/mile or empty string",
+  "miles": "total trip miles if shown in the document (number only), else empty string",
+  "requirements": "driver-relevant instructions summarized in English, max 700 characters, or empty string",
   "pickups": [
     {
       "number": 1,
@@ -241,6 +244,7 @@ Rules:
 - time: copy the appointment/arrival time EXACTLY as written in the document for that specific stop, character for character, including ranges, AM/PM and timezone (e.g. "7PM", "0900-1100", "09:00 - 11:00 CST"). Do NOT reformat, convert, round or shorten it. Look carefully in the whole document (stop details, appointment, window, schedule tables) for each stop's time; every stop, including deliveries, normally has one. Leave it empty ONLY if the document truly shows no time for that stop.
 - instruction/commodity: empty string if not shown in the document
 - vrid/pu_number/bol/appt/po: only fill in if explicitly shown in the document for that specific stop; otherwise return an empty string. Do not guess or invent values.
+- requirements: summarize ONLY what the driver must do or have: required equipment/PPE (vests, straps, padlock, E-track, clean trailer), inspection/photo/check-in/tracking requirements, deductions and penalties with amounts, delay-notification rules, contact restrictions, paperwork/BOL/POD deadline and email, trailer return rules. Do NOT include legal boilerplate, insurance/indemnity text or damage cost schedules. Short plain sentences. Empty string if nothing.
 - Return ONLY the JSON, nothing else"""
 
 EDIT_PROMPT = """You are a freight dispatcher assistant helping edit load data.
@@ -310,7 +314,7 @@ def _stop_block(lines, stop, header):
         lines.append(f"<code>{chr(10).join(code_lines)}</code>")
 
 
-def build_message(load_data, empty_miles, loaded_miles):
+def build_group_message(load_data, empty_miles, loaded_miles):
     lines = []
     lines.append(f"📌Broker:  {_esc(load_data.get('broker', ''))}")
     lines.append("Al Amin Express Inc")
@@ -339,6 +343,163 @@ def build_message(load_data, empty_miles, loaded_miles):
     return "\n".join(lines)
 
 
+# --- NEW LOAD format (driverga yuboriladigan) -----------------------------
+CARRIER_NAME = "AL-AMIN EXPRESS INC"
+CARRIER_MC = "1388474"
+
+_TIME_RE = re.compile(r"\b(\d{1,2}):?(\d{2})?(?:\s*([AaPp][Mm]))?\b")
+
+
+def _norm_time(raw):
+    """'7PM' -> '19:00', '0900-1100' -> '09:00-11:00', '09:00 - 11:00 CST' -> '09:00 - 11:00 CST'."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+
+    def conv(m):
+        h, mi, ap = m.group(1), m.group(2), m.group(3)
+        if mi is None and ap is None:
+            return m.group(0)
+        h = int(h)
+        mi = int(mi or 0)
+        if ap:
+            h = h % 12 + (12 if ap.lower() == "pm" else 0)
+        if h > 23 or mi > 59:
+            return m.group(0)
+        return f"{h:02d}:{mi:02d}"
+
+    return _TIME_RE.sub(conv, raw)
+
+
+def _short_date(raw):
+    m = re.match(r"^\s*(\d{1,2})/(\d{1,2})/(\d{2,4})\s*$", raw or "")
+    if not m:
+        return (raw or "").strip()
+    mo, d, y = m.groups()
+    return f"{int(mo):02d}/{int(d):02d}/{y[-2:]}"
+
+
+def _to_number(raw):
+    m = re.search(r"[\d,]*\.?\d+", str(raw or "").replace(" ", ""))
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def _full_addr(stop):
+    l1 = (stop.get("address_line1") or "").strip()
+    l2 = (stop.get("address_line2") or "").strip()
+    return f"{l1}, {l2}".strip(", ").upper()
+
+
+def _maps_search(addr):
+    return "https://www.google.com/maps/search/?api=1&query=" + quote_plus(addr)
+
+
+def _maps_route(addrs):
+    url = ("https://www.google.com/maps/dir/?api=1&origin=" + quote_plus(addrs[0])
+           + "&destination=" + quote_plus(addrs[-1]))
+    if len(addrs) > 2:
+        url += "&waypoints=" + quote_plus("|".join(addrs[1:-1]))
+    return url
+
+
+def _h(x):
+    return html.escape(str(x or ""), quote=True)
+
+
+def build_message(load_data, empty_miles, loaded_miles):
+    pickups = load_data.get("pickups", []) or []
+    deliveries = load_data.get("deliveries", []) or []
+    stops = [("PU", s) for s in pickups] + [("DO", s) for s in deliveries]
+    addrs = [_full_addr(s) for _, s in stops if _full_addr(s)]
+
+    pay = _to_number(load_data.get("rate"))
+    miles = _to_number(load_data.get("miles")) or float(loaded_miles or 0)
+    rpm = f"${pay / miles:.2f}/mi" if pay and miles else "N/A"
+    pu_num = next((p.get("pu_number") for p in pickups if p.get("pu_number")), "")
+    route = _maps_route(addrs) if len(addrs) >= 2 else None
+
+    L = []
+    L.append(f"📦 <b>NEW LOAD</b> • 🔖 REF: <code>{_h(load_data.get('load_number'))}</code>")
+    L.append(f"🚛 Carrier: <code>{CARRIER_NAME}</code> • MC <code>{CARRIER_MC}</code>")
+    L.append(f"🤝 Broker: {_h(load_data.get('broker'))}")
+    if pu_num:
+        L.append(f"PU# <code>{_h(pu_num)}</code>")
+    L.append("")
+    pay_icon = f'<a href="{_h(route)}">💰</a>' if route else "💰"
+    L.append(f"{pay_icon} PAY: ${pay:,.0f}" if pay else f"{pay_icon} PAY: N/A")
+    L.append(f"📉 RPM: {rpm}")
+    L.append(f"🚚 Miles: {miles:,.0f}")
+    if empty_miles:
+        L.append(f"📍 Deadhead: {empty_miles:,.0f} mi")
+    if route:
+        L.append(f'🗺 <a href="{_h(route)}">Open full route</a>')
+
+    for kind, s in stops:
+        L.append("")
+        L.append("🛻 Pickup" if kind == "PU" else "🏁 Delivery")
+        L.append(f"📅 {_h(_short_date(s.get('date')))} @ {_h(_norm_time(s.get('time')))}")
+        place = (s.get("facility") or "").strip().upper()
+        if not place:
+            place = re.split(r",", s.get("address_line2") or "")[0].strip().upper()
+        instr = (s.get("instruction") or "").strip().upper()
+        if place:
+            L.append(f"🏠 {_h(place)}" + (f" ({_h(instr)})" if instr else ""))
+        l1 = (s.get("address_line1") or "").strip().upper()
+        l2 = (s.get("address_line2") or "").replace(",", "").strip().upper()
+        L.append("")
+        L.append(f"<pre>{_h(l1)}\n{_h(l2)}</pre>")
+        L.append("")
+        a = _full_addr(s)
+        if a:
+            L.append(f'👉 <a href="{_h(_maps_search(a))}">GOOGLE MAP</a>')
+
+    commodity = next((s.get("commodity") for _, s in stops if s.get("commodity")), "")
+    weight = re.sub(r"[^\d.]", "", str(load_data.get("weight") or "").replace(",", ""))
+    specs = []
+    if weight:
+        specs.append(f"• ⚖️ <code>{_h(weight)}</code>")
+    if load_data.get("equipment"):
+        specs.append(f"• 🚛 {_h(str(load_data['equipment']).upper())}")
+    if commodity:
+        specs.append(f"• 📦 {_h(str(commodity).upper())}")
+    if specs:
+        L.append("")
+        L.append("📦 <b>Load Specs</b>")
+        L.extend(specs)
+
+    req = (load_data.get("requirements") or "").strip()
+    if req:
+        L.append("")
+        L.append("📋 <b>DRIVER INSTRUCTIONS — tap to open</b>")
+        L.append(f"<blockquote expandable>{_h(req[:1500])}</blockquote>")
+
+    return "\n".join(L)
+
+
+def build_dispatcher_note(load_data, empty_miles, loaded_miles):
+    pay = _to_number(load_data.get("rate"))
+    miles = _to_number(load_data.get("miles")) or float(loaded_miles or 0)
+    parts = [f"📍 Deadhead: {empty_miles} mi", f"Loaded: {loaded_miles} mi"]
+    total = (empty_miles or 0) + (loaded_miles or 0)
+    if pay and total:
+        parts.append(f"RPM (with deadhead): ${pay / total:.2f}/mi")
+    return " • ".join(parts)
+
+
+async def send_load(message, load_data, empty_miles, loaded_miles):
+    await message.reply_text(
+        build_message(load_data, empty_miles, loaded_miles),
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+    await message.reply_text(build_dispatcher_note(load_data, empty_miles, loaded_miles))
+
+
 async def _routes_api_miles(http, origin, destination):
     r = await http.post(
         "https://routes.googleapis.com/directions/v2:computeRoutes",
@@ -360,7 +521,7 @@ async def _routes_api_miles(http, origin, destination):
         raise RuntimeError("Routes API %s: %s" % (r.status_code, err.get("message", r.text[:200])))
     routes = data.get("routes") or []
     if not routes:
-        raise RuntimeError("Routes API: yo'nalish topilmadi")
+        raise RuntimeError("Routes API: route not found")
     return round(routes[0]["distanceMeters"] / 1609.344)
 
 
@@ -386,7 +547,7 @@ async def _distance_matrix_miles(http, origin, destination):
 async def get_distance_miles(origin, destination):
     """Returns (miles, error). error is None on success."""
     if not GOOGLE_MAPS_KEY:
-        return 0, "GOOGLE_MAPS_KEY secret o'rnatilmagan"
+        return 0, "GOOGLE_MAPS_KEY secret is not set"
     errors = []
     async with httpx.AsyncClient(timeout=15) as http:
         for fn in (_routes_api_miles, _distance_matrix_miles):
@@ -418,7 +579,7 @@ async def calculate_miles(current_location, load_data):
 
 async def _warn_if_errors(message, errors):
     if errors:
-        await message.reply_text("⚠️ Mil to'liq hisoblanmadi:\n" + errors[0][:300])
+        await message.reply_text("⚠️ Miles could not be fully calculated:\n" + errors[0][:300])
 
 
 def _read_docx(file_bytes):
@@ -459,7 +620,7 @@ async def extract_load_data(file_bytes, filename, caption=""):
             text = "[Could not parse: " + str(e) + "]"
         response = await generate_with_retry(model, EXTRACT_PROMPT + "\n\nDocument content:\n" + text[:12000])
     elif ext == "doc":
-        raise ValueError("Eski .doc format qo'llab-quvvatlanmaydi. Iltimos, .docx yoki PDF yuboring.")
+        raise ValueError("Old .doc format is not supported. Please send .docx or PDF.")
     elif ext in ("xlsx", "xlsm"):
         try:
             text = _read_xlsx(file_bytes)
@@ -467,7 +628,7 @@ async def extract_load_data(file_bytes, filename, caption=""):
             text = "[Could not parse: " + str(e) + "]"
         response = await generate_with_retry(model, EXTRACT_PROMPT + "\n\nSpreadsheet content:\n" + text[:12000])
     elif ext == "xls":
-        raise ValueError("Eski .xls format qo'llab-quvvatlanmaydi. Iltimos, .xlsx, CSV yoki PDF yuboring.")
+        raise ValueError("Old .xls format is not supported. Please send .xlsx, CSV or PDF.")
     elif ext == "csv":
         text = file_bytes.decode("utf-8", errors="replace")[:12000]
         response = await generate_with_retry(model, EXTRACT_PROMPT + "\n\nSpreadsheet content:\n" + text)
@@ -502,6 +663,7 @@ async def help_cmd(update, context):
         "2️⃣ Ask your current location\n"
         "3️⃣ Calculate empty & loaded miles\n"
         "4️⃣ Send formatted dispatcher message\n\n"
+        "/group — get the last load in the old group format\n"
         "/cancel to cancel current operation"
     )
     return ConversationHandler.END
@@ -547,8 +709,7 @@ async def receive_location(update, context):
     await update.message.reply_text("🗺 Calculating miles...")
     try:
         empty_miles, loaded_miles, errors = await calculate_miles(current_location, load_data)
-        final_message = build_message(load_data, empty_miles, loaded_miles)
-        await update.message.reply_text(final_message, parse_mode="HTML")
+        await send_load(update.message, load_data, empty_miles, loaded_miles)
         await _warn_if_errors(update.message, errors)
         context.user_data["current_location"] = current_location
         context.user_data["empty_miles"] = empty_miles
@@ -557,6 +718,21 @@ async def receive_location(update, context):
         logger.exception("Miles calculation error")
         await update.message.reply_text("❌ Error: " + str(e))
         context.user_data.clear()
+    return ConversationHandler.END
+
+
+@require_auth
+async def group_cmd(update, context):
+    load_data = context.user_data.get("load_data")
+    if not load_data:
+        await update.message.reply_text("Send a rate confirmation first.")
+        return ConversationHandler.END
+    msg = build_group_message(
+        load_data,
+        context.user_data.get("empty_miles", 0),
+        context.user_data.get("loaded_miles", 0),
+    )
+    await update.message.reply_text(msg, parse_mode="HTML")
     return ConversationHandler.END
 
 
@@ -618,9 +794,8 @@ async def chat_fallback(update, context):
                     empty_miles = context.user_data.get("empty_miles", 0)
                     loaded_miles = context.user_data.get("loaded_miles", 0)
 
-                final_message = build_message(updated_data, empty_miles, loaded_miles)
                 await update.message.reply_text("✅ Updated:")
-                await update.message.reply_text(final_message, parse_mode="HTML")
+                await send_load(update.message, updated_data, empty_miles, loaded_miles)
                 return
 
             prompt = (
@@ -677,6 +852,7 @@ def main():
     app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("group", group_cmd))
     app.add_handler(conv_handler)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_fallback))
     logger.info("✅ Bot running…")
