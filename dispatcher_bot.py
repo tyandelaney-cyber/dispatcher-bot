@@ -221,8 +221,7 @@ JSON format:
       "pu_number": "PU number/reference if shown in document, else empty string",
       "bol": "BOL number if shown in document, else empty string",
       "appt": "appointment number/confirmation number if shown in document, else empty string",
-      "po": "PO number if shown in document, else empty string",
-      "other_refs": []
+      "po": "PO number if shown in document, else empty string"
     }
   ],
   "deliveries": [
@@ -239,8 +238,7 @@ JSON format:
       "pu_number": "PU number/reference if shown in document, else empty string",
       "bol": "BOL number if shown in document, else empty string",
       "appt": "appointment number/confirmation number if shown in document, else empty string",
-      "po": "PO number if shown in document, else empty string",
-      "other_refs": []
+      "po": "PO number if shown in document, else empty string"
     }
   ]
 }
@@ -254,7 +252,6 @@ Rules:
 - instruction/commodity: empty string if not shown in the document
 - vrid/pu_number/bol/appt/po: only fill in if explicitly shown in the document for that specific stop; otherwise return an empty string. Do not guess or invent values.
 - instructions: ONLY what the DRIVER must do or have while moving the load. Each bullet max 14 words, plain English, include amounts/numbers. Empty list for a category with nothing in the document. Do NOT include paperwork, invoicing, BOL/POD emailing or deadlines, payment terms, legal boilerplate, insurance/indemnity text, or damage cost schedules.
-- other_refs: any other reference numbers shown for that stop that are not already in vrid/pu_number/bol/appt/po, as "LABEL: value" strings (e.g. "Order #: 123", "Shipment ID: ABC", "Confirmation: XYZ"). Look for labels such as PO, P.O., PU, Pickup #, Pick-up number, Ref, Reference, BOL, Appointment, Appt, Confirmation, Order, Shipment, Seal, Trailer. Empty list if none.
 - Return ONLY the JSON, nothing else"""
 
 EDIT_PROMPT = """You are a freight dispatcher assistant helping edit load data.
@@ -421,14 +418,6 @@ def _h(x):
     return html.escape(str(x or ""), quote=True)
 
 
-_REF_LABELS = [
-    ("pu_number", "PU#"),
-    ("po", "PO#"),
-    ("bol", "BOL#"),
-    ("appt", "Appt#"),
-    ("vrid", "VRID#"),
-]
-
 INSTRUCTION_SECTIONS = [
     ("inspections", "🔍 Inspections and Check-in"),
     ("equipment", "🦺 Equipment and Dress code"),
@@ -437,22 +426,6 @@ INSTRUCTION_SECTIONS = [
     ("rules", "🚫 Rules"),
     ("trailer", "🚛 Trailer"),
 ]
-
-
-def _stop_refs(stop, skip_pu=""):
-    out = []
-    for key, label in _REF_LABELS:
-        val = str(stop.get(key) or "").strip()
-        if not val:
-            continue
-        if key == "pu_number" and val == skip_pu:
-            continue  # already shown in the header
-        out.append(f"🔖 {label} <code>{_h(val)}</code>")
-    for ref in stop.get("other_refs") or []:
-        ref = str(ref or "").strip()
-        if ref:
-            out.append(f"🔖 {_h(ref)}")
-    return out
 
 
 def build_instructions_block(load_data, max_chars=1800):
@@ -510,7 +483,6 @@ def build_message(load_data, empty_miles, loaded_miles, include_instructions=Tru
         L.append("")
         L.append("🛻 Pickup" if kind == "PU" else "🏁 Delivery")
         L.append(f"📅 {_h(_short_date(s.get('date')))} @ {_h(_norm_time(s.get('time')))}")
-        L.extend(_stop_refs(s, skip_pu=str(pu_num or "")))
         place = (s.get("facility") or "").strip().upper()
         if not place:
             place = re.split(r",", s.get("address_line2") or "")[0].strip().upper()
