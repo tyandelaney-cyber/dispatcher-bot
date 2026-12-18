@@ -199,7 +199,14 @@ JSON format:
   "rate": "total rate e.g. $2,500.00",
   "rate_per_mile": "rate per mile e.g. $3.38/mile or empty string",
   "miles": "total trip miles if shown in the document (number only), else empty string",
-  "requirements": "driver-relevant instructions summarized in English, max 700 characters, or empty string",
+  "instructions": {
+    "inspections": ["short English bullets: inspections, trailer photos, check-in/check-out, tracking proof"],
+    "equipment": ["short English bullets: PPE/vests, straps, padlock, E-track, dress code, trailer condition"],
+    "delays": ["short English bullets: when/how to notify about delays, tracking/update rules"],
+    "penalties": ["short English bullets: deductions and fines WITH amounts"],
+    "rules": ["short English bullets: contact restrictions, facility/safety rules, other do/don't"],
+    "trailer": ["short English bullets: trailer return / drop rules and fees"]
+  },
   "pickups": [
     {
       "number": 1,
@@ -214,7 +221,8 @@ JSON format:
       "pu_number": "PU number/reference if shown in document, else empty string",
       "bol": "BOL number if shown in document, else empty string",
       "appt": "appointment number/confirmation number if shown in document, else empty string",
-      "po": "PO number if shown in document, else empty string"
+      "po": "PO number if shown in document, else empty string",
+      "other_refs": []
     }
   ],
   "deliveries": [
@@ -231,7 +239,8 @@ JSON format:
       "pu_number": "PU number/reference if shown in document, else empty string",
       "bol": "BOL number if shown in document, else empty string",
       "appt": "appointment number/confirmation number if shown in document, else empty string",
-      "po": "PO number if shown in document, else empty string"
+      "po": "PO number if shown in document, else empty string",
+      "other_refs": []
     }
   ]
 }
@@ -244,7 +253,8 @@ Rules:
 - time: copy the appointment/arrival time EXACTLY as written in the document for that specific stop, character for character, including ranges, AM/PM and timezone (e.g. "7PM", "0900-1100", "09:00 - 11:00 CST"). Do NOT reformat, convert, round or shorten it. Look carefully in the whole document (stop details, appointment, window, schedule tables) for each stop's time; every stop, including deliveries, normally has one. Leave it empty ONLY if the document truly shows no time for that stop.
 - instruction/commodity: empty string if not shown in the document
 - vrid/pu_number/bol/appt/po: only fill in if explicitly shown in the document for that specific stop; otherwise return an empty string. Do not guess or invent values.
-- requirements: summarize ONLY what the driver must do or have: required equipment/PPE (vests, straps, padlock, E-track, clean trailer), inspection/photo/check-in/tracking requirements, deductions and penalties with amounts, delay-notification rules, contact restrictions, paperwork/BOL/POD deadline and email, trailer return rules. Do NOT include legal boilerplate, insurance/indemnity text or damage cost schedules. Short plain sentences. Empty string if nothing.
+- instructions: ONLY what the DRIVER must do or have while moving the load. Each bullet max 14 words, plain English, include amounts/numbers. Empty list for a category with nothing in the document. Do NOT include paperwork, invoicing, BOL/POD emailing or deadlines, payment terms, legal boilerplate, insurance/indemnity text, or damage cost schedules.
+- other_refs: any other reference numbers shown for that stop that are not already in vrid/pu_number/bol/appt/po, as "LABEL: value" strings (e.g. "Order #: 123", "Shipment ID: ABC", "Confirmation: XYZ"). Look for labels such as PO, P.O., PU, Pickup #, Pick-up number, Ref, Reference, BOL, Appointment, Appt, Confirmation, Order, Shipment, Seal, Trailer. Empty list if none.
 - Return ONLY the JSON, nothing else"""
 
 EDIT_PROMPT = """You are a freight dispatcher assistant helping edit load data.
@@ -411,7 +421,64 @@ def _h(x):
     return html.escape(str(x or ""), quote=True)
 
 
-def build_message(load_data, empty_miles, loaded_miles):
+_REF_LABELS = [
+    ("pu_number", "PU#"),
+    ("po", "PO#"),
+    ("bol", "BOL#"),
+    ("appt", "Appt#"),
+    ("vrid", "VRID#"),
+]
+
+INSTRUCTION_SECTIONS = [
+    ("inspections", "🔍 Inspections and Check-in"),
+    ("equipment", "🦺 Equipment and Dress code"),
+    ("delays", "⏱ Delays and Updates"),
+    ("penalties", "💸 Penalties"),
+    ("rules", "🚫 Rules"),
+    ("trailer", "🚛 Trailer"),
+]
+
+
+def _stop_refs(stop, skip_pu=""):
+    out = []
+    for key, label in _REF_LABELS:
+        val = str(stop.get(key) or "").strip()
+        if not val:
+            continue
+        if key == "pu_number" and val == skip_pu:
+            continue  # already shown in the header
+        out.append(f"🔖 {label} <code>{_h(val)}</code>")
+    for ref in stop.get("other_refs") or []:
+        ref = str(ref or "").strip()
+        if ref:
+            out.append(f"🔖 {_h(ref)}")
+    return out
+
+
+def build_instructions_block(load_data, max_chars=1800):
+    ins = load_data.get("instructions")
+    if not isinstance(ins, dict):
+        # old-style plain text fallback
+        txt = (load_data.get("requirements") or "").strip()
+        if not txt:
+            return ""
+        return ("📋 <b>DRIVER INSTRUCTIONS — tap to open</b>\n"
+                f"<blockquote expandable>{_h(txt[:max_chars])}</blockquote>")
+    parts = []
+    for key, title in INSTRUCTION_SECTIONS:
+        items = [str(i).strip() for i in (ins.get(key) or []) if str(i).strip()][:6]
+        if items:
+            body = "\n".join("• " + _h(i[:160]) for i in items)
+            parts.append(f"<b>{title}</b>\n{body}")
+    while parts and len("\n\n".join(parts)) > max_chars:
+        parts.pop()
+    if not parts:
+        return ""
+    return ("📋 <b>DRIVER INSTRUCTIONS — tap to open</b>\n"
+            "<blockquote expandable>" + "\n\n".join(parts) + "</blockquote>")
+
+
+def build_message(load_data, empty_miles, loaded_miles, include_instructions=True):
     pickups = load_data.get("pickups", []) or []
     deliveries = load_data.get("deliveries", []) or []
     stops = [("PU", s) for s in pickups] + [("DO", s) for s in deliveries]
@@ -443,6 +510,7 @@ def build_message(load_data, empty_miles, loaded_miles):
         L.append("")
         L.append("🛻 Pickup" if kind == "PU" else "🏁 Delivery")
         L.append(f"📅 {_h(_short_date(s.get('date')))} @ {_h(_norm_time(s.get('time')))}")
+        L.extend(_stop_refs(s, skip_pu=str(pu_num or "")))
         place = (s.get("facility") or "").strip().upper()
         if not place:
             place = re.split(r",", s.get("address_line2") or "")[0].strip().upper()
@@ -472,11 +540,11 @@ def build_message(load_data, empty_miles, loaded_miles):
         L.append("📦 <b>Load Specs</b>")
         L.extend(specs)
 
-    req = (load_data.get("requirements") or "").strip()
-    if req:
-        L.append("")
-        L.append("📋 <b>DRIVER INSTRUCTIONS — tap to open</b>")
-        L.append(f"<blockquote expandable>{_h(req[:1500])}</blockquote>")
+    if include_instructions:
+        block = build_instructions_block(load_data)
+        if block:
+            L.append("")
+            L.append(block)
 
     return "\n".join(L)
 
@@ -492,11 +560,17 @@ def build_dispatcher_note(load_data, empty_miles, loaded_miles):
 
 
 async def send_load(message, load_data, empty_miles, loaded_miles):
-    await message.reply_text(
-        build_message(load_data, empty_miles, loaded_miles),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
+    opts = LinkPreviewOptions(is_disabled=True)
+    text = build_message(load_data, empty_miles, loaded_miles)
+    if len(text) <= 4000:
+        await message.reply_text(text, parse_mode="HTML", link_preview_options=opts)
+    else:
+        await message.reply_text(
+            build_message(load_data, empty_miles, loaded_miles, include_instructions=False),
+            parse_mode="HTML", link_preview_options=opts)
+        block = build_instructions_block(load_data, max_chars=3500)
+        if block:
+            await message.reply_text(block, parse_mode="HTML", link_preview_options=opts)
     await message.reply_text(build_dispatcher_note(load_data, empty_miles, loaded_miles))
 
 
